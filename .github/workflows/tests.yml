@@ -13,8 +13,14 @@ jobs:
     - uses: actions/checkout@v7
     - name: install
       run: sudo apt-get update ; sudo apt-get install gfortran gnuplot libgsl-dev libnetcdf-dev libhdf5-dev libzstd-dev liblz4-dev libzfp-dev libeccodes-dev
+    - name: api guard (static)
+      run: cd src ; make api-guard-static
     - name: make
       run: cd src ; make ZSTD=1 LZ4=1 ZFP=1 ECCODES=1
+    - name: api guard
+      run: cd src ; make api-guard
+    - name: abi smoke
+      run: cd src ; make abi-smoke
     - name: make check
       run: cd src ; make check
     - name: make grib_test

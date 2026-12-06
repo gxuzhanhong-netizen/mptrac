@@ -20,6 +20,10 @@ LIBDIR += -L ../libs/build/lib -L ../libs/build/lib64
 # Compiler (gcc, icx, nvc, or clang)...
 COMPILER ?= gcc
 
+# Python interpreter and binutils used by the API guard / ABI probe...
+PYTHON ?= python3
+NM ?= nm
+
 # User-defined preprocessor macros...
 DEFINES ?=
 
@@ -303,7 +307,7 @@ endif
 # Targets...
 # -----------------------------------------------------------------------------
 
-.PHONY: all check clean coverage cppcheck dist doxygen indent install lib lizard mkdocs print-exc strip uninstall wrapper
+.PHONY: all abi-smoke api-guard api-guard-static check clean coverage cppcheck dist doxygen indent install lib lizard mkdocs print-exc strip uninstall wrapper
 
 all: $(EXC)
 	rm -f *~
@@ -334,6 +338,53 @@ $(TESTS) cms_test dd_test gpu_test grib_test kpp_test wrapper_test: all
 	  || (echo "\n===== Test \"$@\" failed! =====" ; exit 1)
 
 check: $(TESTS)
+
+# Optional features compile some public functions out of mptrac.o, so the
+# symbol-level guard is told which prototypes may legitimately be absent.
+API_GUARD_ALLOW ?=
+ifeq ($(MPI),0)
+  API_GUARD_ALLOW += broadcast_large_data
+endif
+ifeq ($(DD),0)
+  API_GUARD_ALLOW += dd_* module_dd
+endif
+ifeq ($(KPP),0)
+  API_GUARD_ALLOW += module_kpp_chem
+endif
+ifeq ($(CMS),0)
+  API_GUARD_ALLOW += compress_cms
+endif
+ifeq ($(SZ3),0)
+  API_GUARD_ALLOW += compress_sz3
+endif
+ifeq ($(ZSTD),0)
+  API_GUARD_ALLOW += compress_zstd compress_zstd_create_cctx
+endif
+ifeq ($(LZ4),0)
+  API_GUARD_ALLOW += compress_lz4
+endif
+ifeq ($(ZFP),0)
+  API_GUARD_ALLOW += compress_zfp
+endif
+ifeq ($(ECCODES),0)
+  API_GUARD_ALLOW += read_met_grib*
+endif
+
+# Verify that the public prototypes, the object's exported symbols, and the
+# Fortran BIND(C) mirror of ctl_t all agree...
+api-guard: mptrac.o
+	$(PYTHON) ../.github/scripts/check_api_symbols.py --object mptrac.o --nm $(NM) \
+	  --allow-missing "$(API_GUARD_ALLOW)"
+
+# Checks that need no compiler and no build tree...
+api-guard-static:
+	$(PYTHON) ../.github/scripts/check_api_symbols.py --nm $(NM)
+	$(PYTHON) ../.github/scripts/check_api_symbols.py --self-test
+
+# ABI smoke test: C and Fortran must agree on sizeof(ctl_t) and on every
+# field offset. Needs gcc and gfortran, but not netCDF, GSL or MPI...
+abi-smoke:
+	$(PYTHON) ../.github/scripts/abi_probe.py
 
 clean:
 	rm -rf $(EXC) trac_fortran lib* *.o *.mod *.gcda *.gcno *.gcov coverage* *~

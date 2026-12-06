@@ -9039,13 +9039,19 @@ void mptrac_update_device(
     SELECT_TIMER("UPDATE_DEVICE", "MEMORY");
     /* Only the first atm->np entries of the particle arrays are in use.
        Copying the whole structure would transfer sizeof(atm_t), which is
-       about 1.5 GiB for the default NP and NQ settings. */
+       about 1.5 GiB for the default NP and NQ settings.  The particle
+       count itself is a scalar and is always kept in sync; the arrays are
+       skipped when no particle is active, because a zero-length array
+       section is not portable between OpenACC implementations. */
     const int npatm = atm->np;
-#pragma acc update device(atm->np, atm->time[0:npatm], atm->p[0:npatm], \
+#pragma acc update device(atm->np)
+    if (npatm > 0) {
+#pragma acc update device(atm->time[0:npatm], atm->p[0:npatm], \
                          atm->lon[0:npatm], atm->lat[0:npatm])
-    for (int iq = 0; iq < NQ; iq++) {
+      for (int iq = 0; iq < NQ; iq++) {
 #pragma acc update device(atm->q[iq][0:npatm])
-      ;
+        ;
+      }
     }
 #endif
   }
@@ -9104,13 +9110,19 @@ void mptrac_update_host(
     SELECT_TIMER("UPDATE_HOST", "MEMORY");
     /* Only the first atm->np entries of the particle arrays are in use.
        Copying the whole structure would transfer sizeof(atm_t), which is
-       about 1.5 GiB for the default NP and NQ settings. */
+       about 1.5 GiB for the default NP and NQ settings.  mptrac_write_output()
+       calls this once per time step as soon as any deposition output is
+       enabled, so the full-structure variant would dominate the runtime.
+       The arrays are skipped when no particle is active, because a
+       zero-length array section is not portable between implementations. */
     const int npatm = atm->np;
+    if (npatm > 0) {
 #pragma acc update host(atm->time[0:npatm], atm->p[0:npatm], \
                        atm->lon[0:npatm], atm->lat[0:npatm])
-    for (int iq = 0; iq < NQ; iq++) {
+      for (int iq = 0; iq < NQ; iq++) {
 #pragma acc update host(atm->q[iq][0:npatm])
-      ;
+        ;
+      }
     }
 #endif
   }

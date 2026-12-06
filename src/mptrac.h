@@ -9811,52 +9811,6 @@ void write_csi(
   const double t);
 
 /**
- * @brief Writes ensemble-based Critical Success Index (CSI) and other
- *        verification statistics to an output file.
- *
- * This function computes and writes various statistical verification metrics
- * that assess the performance of ensemble forecasts compared to observations.
- * The output includes, for each ensemble member:
- * - Critical Success Index (CSI)
- * - Equitable Threat Score (ETS)
- * - Bias (forecast/observation ratio)
- * - Probability of Detection (POD)
- * - False Alarm Rate (FAR)
- * - Correlation coefficients (Pearson, Spearman)
- * - Error metrics (mean error, RMSE, mean absolute error)
- * - Log-likelihood of the normalized errors
- *
- * On the first invocation (when `t == ctl->t_start`), the function loads
- * observation data and kernel weights, allocates necessary arrays, and
- * creates a new output file with a descriptive header.
- * On the final call (when `t == ctl->t_stop`), the function closes the file
- * and frees all persistent memory.
- *
- * Output is written at time steps divisible by `ctl->csi_dt_out`.
- *
- * @param[in] filename  Path to the output file where statistics will be written.
- * @param[in] ctl       Pointer to control structure containing configuration,
- *                      ensemble settings, and spatial/time grid info.
- * @param[in] atm       Pointer to atmospheric data structure holding model output.
- * @param[in] t         Current simulation/model time.
- *
- * @note This function maintains internal static buffers and handles memory
- *       management across time steps. It validates input configuration and
- *       will terminate with an error message if required quantities are missing
- *       or if limits (e.g., number of ensembles or data points) are exceeded.
- *
- * @throws If required quantities (mass or ensemble IDs) are undefined,
- *         if ensemble IDs are out of bounds, or if the output file cannot be created.
- *
- * @author Mingzhao Liu
- */
-void write_csi_ens(
-  const char *filename,
-  const ctl_t * ctl,
-  const atm_t * atm,
-  const double t);
-
-/**
  * @brief Writes ensemble data to a file.
  *
  * The `write_ens` function processes air parcel data to calculate

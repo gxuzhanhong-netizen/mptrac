@@ -101,3 +101,4 @@ tests/wrapper_test/data/
 
 # Python bytecode from the test helpers
 tests/depo_gpu/__pycache__/
+.github/scripts/__pycache__/

@@ -132,10 +132,14 @@ export CC FC DEFINES FPPFLAGS
 
 # Compile for GPUs...
 ifeq ($(GPU),1)
+  # Target architectures. cc80 code runs on all Ampere and Hopper cards,
+  # which is why the default is the portable pair; set GPU_CC=cc86 for a
+  # single native architecture.
+  GPU_CC ?= cc80,cc90
   ifeq ($(COMPILER),gcc)
     CFLAGS += -fopenacc -foffload=-lm
   else ifeq ($(COMPILER),nvc)
-    CFLAGS += -acc -gpu=cc80,cc90
+    CFLAGS += -acc -gpu=$(GPU_CC)
     ifeq ($(GPU_PIN),1)
       CFLAGS += -gpu=mem:separate:pinnedalloc
     endif

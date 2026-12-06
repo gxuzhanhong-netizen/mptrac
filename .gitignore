@@ -104,3 +104,4 @@ tests/depo_gpu/__pycache__/
 
 # NVHPC runtime libraries staged for the GPU image
 projects/containers/gpu/nvhpc-runtime/
+bin_gpu/

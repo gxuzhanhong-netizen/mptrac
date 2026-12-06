@@ -98,3 +98,6 @@ tests/trac_test/data/
 tests/tropo_test/data/
 tests/wrapper_test/data/
 **/.ipynb_checkpoints/
+
+# Python bytecode from the test helpers
+tests/depo_gpu/__pycache__/

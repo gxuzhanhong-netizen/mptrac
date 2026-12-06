@@ -7,6 +7,20 @@ ground inventory is used as a scientific product.
 Scope: `module_sedi`, `module_dry_depo`, `module_wet_depo`,
 `module_radio_depo`, and the `depo_t` ground inventory.
 
+This branch is a full build of the upstream model: every source file,
+`ctl_t` field (352), `module_*` routine and test case of `master` is
+present, and the deposition work below is added on top of it. The only
+source-level changes relative to `master` are
+
+| change | where |
+|---|---|
+| particle transfers copy `atm->np` elements instead of `sizeof(atm_t)` | `mptrac_update_{host,device}()` |
+| the transfer is skipped when `atm->np == 0` (zero-length array sections are not portable) | same |
+| `GPU_CC` actually selects `-gpu=` architectures | `src/Makefile` |
+| `make api-guard`, `make api-guard-static`, `make abi-smoke` | `src/Makefile`, `.github/` |
+| `tests/depo_gpu/`, `scripts/build_gpu.sh`, this document | new |
+| dangling `write_csi_ens()` prototype removed (no definition since the function was merged into `write_csi()` in 188b18c3) | `src/mptrac.h` |
+
 ---
 
 ## 1. Where the deposition state lives
@@ -57,11 +71,20 @@ Both functions now copy the active prefix only:
 
 ```c
 const int npatm = atm->np;
-#pragma acc update device(atm->np, atm->time[0:npatm], atm->p[0:npatm],
-                          atm->lon[0:npatm], atm->lat[0:npatm])
-for (int iq = 0; iq < NQ; iq++)
-  #pragma acc update device(atm->q[iq][0:npatm])
+#pragma acc update device(atm->np)
+if (npatm > 0) {
+#pragma acc update device(atm->time[0:npatm], atm->p[0:npatm],
+                         atm->lon[0:npatm], atm->lat[0:npatm])
+  for (int iq = 0; iq < NQ; iq++)
+#pragma acc update device(atm->q[iq][0:npatm])
+    ;
+}
 ```
+
+The scalar `atm->np` is always transferred, so the device always knows how
+many parcels exist; only the array sections are conditional. A zero-length
+array section (`[0:0]`) is rejected by some OpenACC implementations, which
+is why the guard is there rather than a plain slice.
 
 Measured on `tests/depo_test` (same test, same hardware, old binary built
 before the change):
@@ -116,12 +139,27 @@ the criteria in `judge.py`.
 | all files vs `data.ref` | 23 / 30 byte-identical |
 | the other 7 | differ only in `lwc`/`iwc`, ≤ 1.4e-11 kg/kg |
 | gcc CPU build vs `data.ref` | 30 / 30 byte-identical |
+| `tests/gpu_test` on the GPU (all quantities, 3-day forecast) | **44 / 44 byte-identical** |
 
 The seven remaining files are exactly those whose `atm_*.tab` carries cloud
 water content. The difference is the last-bit ordering of the trilinear
 interpolation in `intpol_met_space_3d`; `iwc` is numerically zero in the dry
 cases (`-1.4e-11` in the reference too, i.e. the reference is negative as
 well), so only round-off is being compared there.
+
+`tests/gpu_test` is the check that the rest of the model is untouched: it
+exercises advection, convection, turbulence, chemistry, ensemble, station,
+CSI, profile, sample, grid, budget and VTK output in one 3-day run, and the
+GPU build reproduces every reference file byte for byte.
+
+The same test on a gcc CPU build differs from `data.ref` in 40 of 44 files on
+this host. That is not caused by the deposition work: an unmodified
+`origin/master` tree compiled with the same gcc 12.4 produces output that is
+byte-identical to this branch (44 / 44 files), while both differ from
+`data.ref` in the last bit of the random parcel initialisation
+(`6.10577` vs `6.10576`, one ulp). The reference files were generated with a
+different gcc/libm generation. Compare GPU-to-CPU on the same host, not
+against a foreign reference, when the criterion is a byte diff.
 
 ## 5. First-principles checks
 

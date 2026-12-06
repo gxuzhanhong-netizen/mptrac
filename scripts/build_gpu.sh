@@ -82,6 +82,21 @@ fi
 rm -f /tmp/.mptrac_elf
 
 mkdir -p "$ROOT/bin_gpu"
-cp trac time2jsec "$ROOT/bin_gpu/"
+# The web runner needs all three model tools: atm_init writes the initial
+# particle state, trac does the transport, atm_conv converts the output.
+cp trac time2jsec atm_init atm_conv "$ROOT/bin_gpu/"
+
+# Record what was built.  The deployment reads this file to decide whether
+# the binary is a GPU build and which meteorological grids it can accept
+# (EX*EY must cover the input grid, see docs/GPU_DEPLOY.md).
+python3 "$ROOT/scripts/build_meta.py" \
+  --header "$ROOT/src/mptrac.h" \
+  --bin "$ROOT/bin_gpu/trac" \
+  --dims "$MPTRAC_DIMS" \
+  --gpu-cc "$GPU_CC" \
+  --compiler "$(nvc --version 2>&1 | tail -1)" \
+  --extra "cuda_path=$CUDA_PATH" \
+  --out "$ROOT/bin_gpu/build_meta.json"
+
 echo
-echo "installed: $ROOT/bin_gpu/{trac,time2jsec}"
+echo "installed: $ROOT/bin_gpu/{trac,time2jsec,build_meta.json}"

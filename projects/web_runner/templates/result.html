@@ -163,6 +163,22 @@
       </div>
     </div>
 
+    {% if compute %}
+    <p class="w3-center" style="margin-top:12px; color:#9fb3c8; font-size:16px;">
+      Compute backend:
+      <span style="color:{{ '#7ee787' if compute.backend == 'gpu' else '#ffd166' }}; font-weight:600;">
+        {{ compute.backend_label }}
+      </span>
+      &middot; {{ '%.2f'|format(compute.trac_seconds) }} s
+      {% if compute.kernel_launches is not none %}
+      &middot; {{ compute.kernel_launches }} device kernel launches
+      {% endif %}
+      {% if compute.dims %}
+      &middot; grid capacity {{ compute.dims.EX }}&times;{{ compute.dims.EY }}&times;{{ compute.dims.EP }}
+      {% endif %}
+    </p>
+    {% endif %}
+
     <br>
 
     <h3 class="w3-center">Download</h3>

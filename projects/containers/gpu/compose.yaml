@@ -1,0 +1,52 @@
+services:
+  mptrac-web-gpu:
+    build:
+      context: ../../..
+      dockerfile: projects/containers/gpu/Dockerfile.gpu
+    image: ${MPTRAC_IMAGE:-mptrac-web-gpu:local}
+    container_name: mptrac-web-gpu
+    restart: unless-stopped
+
+    ports:
+      - "${MPTRAC_PORT:-8080}:80"
+
+    environment:
+      # Meteorological data root, mounted read-only below.
+      MET_ACCESS_PATH: ${MET_ACCESS_PATH}
+      # Never fall back to the CPU: the container refuses to start when the
+      # binary is not an OpenACC build or no CUDA device is visible.
+      MPTRAC_REQUIRE_GPU: "1"
+      # One model run per GPU; concurrent runs would exhaust the device.
+      MPTRAC_GPU_SERIAL: "1"
+      # Run the deposition regression against the CPU reference at start-up.
+      MPTRAC_VERIFY_ON_START: ${MPTRAC_VERIFY_ON_START:-1}
+
+    volumes:
+      - ${DATA_HOST_PATH}:${DATA_HOST_PATH}:ro
+
+    # Reserve the GPU for this container.  Docker Compose v2 understands the
+    # device reservation; plain `docker run` needs --gpus all instead.
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - |
+          import sys, urllib.request
+          try:
+              code = urllib.request.urlopen('http://127.0.0.1/healthz', timeout=5).status
+          except Exception:
+              sys.exit(1)
+          sys.exit(0 if code == 200 else 1)
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 180s

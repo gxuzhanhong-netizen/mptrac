@@ -3,7 +3,8 @@
 This directory contains Docker-based deployment configurations for the
 [MPTRAC Web Runner](../web_runner/). The Docker setup uses the image
 `amirnikfal/mptrac-web` provided by Amir Nikfal and supports HTTP and
-HTTPS deployments.
+HTTPS deployments. A third configuration, [`gpu/`](gpu/), deploys the same
+web runner on top of the OpenACC build of the model.
 
 ## Directory structure
 
@@ -14,6 +15,10 @@ HTTPS deployments.
   Docker Compose.
 - [`docker/https/`](docker/https/) contains an HTTPS deployment with
   Nginx as a reverse proxy and externally managed TLS certificates.
+- [`gpu/`](gpu/) contains the GPU deployment: an image built around the
+  OpenACC binary, a Compose file that reserves the device, and a start-up
+  gate that refuses to serve unless the GPU is usable and reproduces the
+  reference results.
 
 Both deployments use the prebuilt Docker image
 `amirnikfal/mptrac-web:0.1` by default; their image tags can be changed

@@ -1,5 +1,7 @@
-from flask import Flask, render_template, request, send_from_directory
+from flask import Flask, render_template, request, send_from_directory, jsonify
 import argparse
+import contextlib
+import fcntl
 import os, time, uuid, glob, shutil, textwrap, zipfile, subprocess, multiprocessing
 from datetime import datetime, timezone
 import numpy as np
@@ -13,10 +15,13 @@ import json
 from logging.handlers import RotatingFileHandler
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
-# MPTRAC tool paths and local test-mode defaults.
-ATM_INIT_CMD = '../../src/atm_init'
-TRAC_CMD = '../../src/trac'
-ATM_CONV_CMD = '../../src/atm_conv'
+import gpucheck
+
+# MPTRAC tool paths, overridable so the same code runs the CPU build in a
+# development checkout and the OpenACC build inside the GPU container.
+ATM_INIT_CMD = os.environ.get('MPTRAC_ATM_INIT_BIN', '../../src/atm_init')
+TRAC_CMD = os.environ.get('MPTRAC_TRAC_BIN', '../../src/trac')
+ATM_CONV_CMD = os.environ.get('MPTRAC_ATM_CONV_BIN', '../../src/atm_conv')
 MET_ACCESS_TIMEOUT = 10
 MET_ACCESS_PATH = os.environ.get('MET_ACCESS_PATH', '/mnt/slmet_mnt/met_data/').rstrip('/') + '/'
 TEST_MET_SOURCE = 'erai_6h'
@@ -42,6 +47,113 @@ handler.setFormatter(logging.Formatter('[%(asctime)s] %(levelname)s in %(threadN
 logger.addHandler(handler)
 
 # Global constants for output variables and timeouts.
+
+# ---------------------------------------------------------------------------
+# Compute backend.
+#
+# The deployment must never advertise GPU acceleration while it is really
+# running the CPU build, and it must not accept a meteorological grid that
+# the binary cannot hold (EX*EY is a compile-time capacity, not a hint).
+# Both conditions are checked here, at import time, so a misconfigured
+# container fails instead of producing slow or wrong results.
+# ---------------------------------------------------------------------------
+BUILD_META_PATH = (os.environ.get('MPTRAC_BUILD_META')
+                   or gpucheck.default_meta_path(TRAC_CMD))
+REQUIRE_GPU = gpucheck.truthy(os.environ.get('MPTRAC_REQUIRE_GPU', ''))
+GPU_SERIAL = gpucheck.truthy(os.environ.get('MPTRAC_GPU_SERIAL', '1'))
+# NV_ACC_NOTIFY prints one line per device operation; it is the direct proof
+# that a run executed on the GPU, but it is far too verbose for production.
+# The start-up verification always enables it; individual runs only when
+# MPTRAC_ACC_NOTIFY=1 is set for debugging.
+ACC_NOTIFY = gpucheck.truthy(os.environ.get('MPTRAC_ACC_NOTIFY', ''))
+GPU_LOCK_FILE = os.environ.get('MPTRAC_GPU_LOCK', '/tmp/mptrac-gpu.lock')
+GPU_HEADROOM = float(os.environ.get('MPTRAC_GPU_HEADROOM', '1.0'))
+
+PROBE = gpucheck.probe(TRAC_CMD, BUILD_META_PATH, REQUIRE_GPU)
+BACKEND = PROBE['backend']
+GPU_LIST = PROBE['devices'].get('gpus') or []
+
+if REQUIRE_GPU and not PROBE['ok']:
+    for _problem in PROBE['problems']:
+        logger.critical('[GPU] %s', _problem)
+    raise SystemExit('refusing to start: the configured compute backend is '
+                     'not usable')
+
+logger.info('[GPU] backend=%s trac=%s gpus=%d meta=%s',
+            BACKEND, TRAC_CMD, len(GPU_LIST),
+            PROBE['meta'].get('dims') if PROBE['meta'] else 'none')
+if PROBE['vram']:
+    logger.info('[GPU] estimated device memory: %.0f MiB (%d met buffers, '
+                'EX=%s EY=%s EP=%s NP=%s)', PROBE['vram']['total_mib'],
+                PROBE['vram']['met_buffers'],
+                (PROBE['meta'] or {}).get('dims', {}).get('EX'),
+                (PROBE['meta'] or {}).get('dims', {}).get('EY'),
+                (PROBE['meta'] or {}).get('dims', {}).get('EP'),
+                (PROBE['meta'] or {}).get('dims', {}).get('NP'))
+
+
+def backend_label():
+    """Short human-readable description of the compute backend."""
+    if BACKEND == 'gpu' and GPU_LIST:
+        return 'GPU: ' + GPU_LIST[0].get('name', 'CUDA device')
+    if BACKEND == 'gpu':
+        return 'GPU: CUDA device'
+    return 'CPU'
+
+
+@contextlib.contextmanager
+def gpu_slot(run_id='-'):
+    """Serialise model runs on a single GPU.
+
+    One trac process needs the whole card at deployment dimensions (two
+    meteorological states plus the particle arrays), so two concurrent
+    runs would exhaust the device memory.  A file lock works across the
+    gunicorn workers because they are separate processes.
+    """
+    if not (GPU_SERIAL and BACKEND == 'gpu'):
+        yield
+        return
+    directory = os.path.dirname(GPU_LOCK_FILE) or '.'
+    os.makedirs(directory, exist_ok=True)
+    logger.info('[GPU] [%s] waiting for the GPU slot', run_id)
+    with open(GPU_LOCK_FILE, 'w') as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            logger.info('[GPU] [%s] GPU slot acquired', run_id)
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def gpu_headroom_error():
+    """Return an error message if the GPU cannot take another run."""
+    if BACKEND != 'gpu' or not PROBE['vram']:
+        return None
+    inventory = gpucheck.devices()
+    gpus = inventory.get('gpus') or []
+    if not gpus:
+        return 'no CUDA device is visible to the model process'
+    free = gpus[0].get('free_mib')
+    needed = PROBE['vram']['total_mib'] * GPU_HEADROOM
+    if free and free < needed:
+        return ('not enough free GPU memory: the run needs about %.0f MiB, '
+                '%.0f MiB are free on %s'
+                % (needed, free, gpus[0].get('name', 'the GPU')))
+    return None
+
+
+def count_kernel_launches(output):
+    """Count device kernel launches reported by NV_ACC_NOTIFY.
+
+    NVHPC prints one line per accelerator operation, for example
+    ``launch CUDA kernel  file=... function=module_position line=6003 ...``.
+    """
+    if not output:
+        return 0
+    markers = ('launch CUDA kernel', 'kernel launched')
+    return sum(1 for line in output.splitlines()
+               if any(m in line for m in markers))
+
 
 # Clean up old run directories and ZIP files.
 def clean_old_runs(max_age_sec=3600):
@@ -72,31 +184,51 @@ def fast_zip_no_compression(zip_path, source_dir):
 
 # Initialize the Flask application and feature flags.
 app = Flask(__name__)
-app.config['TEST_MODE'] = False
+# MPTRAC_TEST_MODE lets a container serve the bundled ERA-Interim test data
+# without touching the production meteorological archive (used by the
+# deployment smoke test); the command line --test sets the same flag.
+app.config['TEST_MODE'] = gpucheck.truthy(os.environ.get('MPTRAC_TEST_MODE', ''))
 
 # Available meteorological data sources and their metadata.
+# NX/NY are the horizontal dimensions of the global grids these sources are
+# published on.  MPTRAC holds the fields in arrays sized at compile time
+# (EX*EY) and aborts in read_met() when the file is larger, so the web
+# runner checks the grid against the build capacity before starting a run.
 MET_OPTIONS = {
     'aifs_6h': dict(METBASE=f'{MET_ACCESS_PATH}ecmwf/open_data/data/aifs-single_YYYY_MM_DD/aifs-single',
-                    DT_MET=21600, MET_VERT_COORD=0, MET_PRESS_LEVEL_DEF=-1, MET_NAME='ECMWF AIFS'),
+                    DT_MET=21600, MET_VERT_COORD=0, MET_PRESS_LEVEL_DEF=-1, MET_NAME='ECMWF AIFS',
+                    NX=1440, NY=721),
     'ifs_6h': dict(METBASE=f'{MET_ACCESS_PATH}ecmwf/open_data/data/ifs_YYYY_MM_DD/ifs',
-                   DT_MET=21600, MET_VERT_COORD=0, MET_PRESS_LEVEL_DEF=-1, MET_NAME='ECMWF IFS'),
+                   DT_MET=21600, MET_VERT_COORD=0, MET_PRESS_LEVEL_DEF=-1, MET_NAME='ECMWF IFS',
+                   NX=1440, NY=721),
     'gfs_3h': dict(METBASE=f'{MET_ACCESS_PATH}ncep/gfs/data_YYYY_MM_DD/gfs',
-                   DT_MET=10800, MET_VERT_COORD=0, MET_PRESS_LEVEL_DEF=-1, MET_NAME='NCEP GFS'),
+                   DT_MET=10800, MET_VERT_COORD=0, MET_PRESS_LEVEL_DEF=-1, MET_NAME='NCEP GFS',
+                   NX=1440, NY=721),
     'era5low_6h': dict(METBASE=f'{MET_ACCESS_PATH}ecmwf/era5.1/resolution_1x1/nc/YYYY/MM/era5',
-                       DT_MET=21600, MET_VERT_COORD=1, MET_PRESS_LEVEL_DEF=6, MET_NAME='ERA5'),
+                       DT_MET=21600, MET_VERT_COORD=1, MET_PRESS_LEVEL_DEF=6, MET_NAME='ERA5',
+                       NX=360, NY=181),
     'erai_6h': dict(METBASE=f'{MET_ACCESS_PATH}ecmwf/era_interim/pressure_0.75deg_v2/nc/YYYY/ei',
-                    DT_MET=21600, MET_VERT_COORD=0, MET_PRESS_LEVEL_DEF=-1, MET_NAME='ERA-Interim'),
+                    DT_MET=21600, MET_VERT_COORD=0, MET_PRESS_LEVEL_DEF=-1, MET_NAME='ERA-Interim',
+                    NX=480, NY=241),
     'jra3q_6h': dict(METBASE=f'{MET_ACCESS_PATH}jma/jra3q/nc/YYYY/jra3q',
-                     DT_MET=21600, MET_VERT_COORD=2, MET_PRESS_LEVEL_DEF=6, MET_NAME='JRA-3Q'),
+                     DT_MET=21600, MET_VERT_COORD=2, MET_PRESS_LEVEL_DEF=6, MET_NAME='JRA-3Q',
+                     NX=288, NY=145),
     'jra55_6h': dict(METBASE=f'{MET_ACCESS_PATH}jma/jra55/nc/YYYY/jra55',
-                     DT_MET=21600, MET_VERT_COORD=4, MET_PRESS_LEVEL_DEF=6, MET_NAME='JRA-55'),
+                     DT_MET=21600, MET_VERT_COORD=4, MET_PRESS_LEVEL_DEF=6, MET_NAME='JRA-55',
+                     NX=288, NY=145),
     'merra2_3h': dict(METBASE=f'{MET_ACCESS_PATH}nasa/merra-2/hybrid/YYYY/merra2',
-                      DT_MET=10800, MET_VERT_COORD=1, MET_PRESS_LEVEL_DEF=6, MET_NAME='MERRA-2'),
+                      DT_MET=10800, MET_VERT_COORD=1, MET_PRESS_LEVEL_DEF=6, MET_NAME='MERRA-2',
+                      NX=576, NY=361),
     'ncep_6h': dict(METBASE=f'{MET_ACCESS_PATH}ncep/reanalysis/nc/YYYY/ncep',
-                    DT_MET=21600, MET_VERT_COORD=0, MET_PRESS_LEVEL_DEF=-1, MET_NAME='NCEP-NCAR Reanalysis 1'),
+                    DT_MET=21600, MET_VERT_COORD=0, MET_PRESS_LEVEL_DEF=-1, MET_NAME='NCEP-NCAR Reanalysis 1',
+                    NX=144, NY=73),
     'ncep2_6h': dict(METBASE=f'{MET_ACCESS_PATH}ncep/reanalysis2/nc/YYYY/ncep2',
-                     DT_MET=21600, MET_VERT_COORD=0, MET_PRESS_LEVEL_DEF=-1, MET_NAME='NCEP-DOE Reanalysis 2')
+                     DT_MET=21600, MET_VERT_COORD=0, MET_PRESS_LEVEL_DEF=-1, MET_NAME='NCEP-DOE Reanalysis 2',
+                     NX=144, NY=73)
 }
+
+# Horizontal size of the bundled era-interim test data (tests/data/ei_*.nc).
+TEST_MET_GRID = (120, 61)
 
 # Output quantities offered in the web interface.
 MAX_OUTPUT_QUANTITIES = 15
@@ -191,11 +323,16 @@ ALLOWED_OUTPUT_QUANTITIES = {
 }
 
 # Run external processes with timeout handling and logging.
-def run_command(cmd, timeout, run_id):
+def run_command(cmd, timeout, run_id, env_extra=None):
     # Actual subprocess invocation.
+    env = None
+    if env_extra:
+        env = os.environ.copy()
+        env.update(env_extra)
     try:
         logger.info(f"[EXEC] [{run_id}] Executing command: {' '.join(cmd)}")
-        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout)
+        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, timeout=timeout, env=env)
         logger.info(f"[EXEC] [{run_id}] Command finished with exit code {result.returncode}.")
         return result.returncode, result.stdout
     except subprocess.TimeoutExpired as e:
@@ -443,6 +580,12 @@ def run():
 
         MET_PRESS_LEVEL_DEF = MET_OPTIONS[met_source]['MET_PRESS_LEVEL_DEF']
         MET_VERT_COORD = MET_OPTIONS[met_source]['MET_VERT_COORD']
+        # Horizontal grid actually read below; the bundled test data is a
+        # 120x61 cut-out of the global 0.75 deg field.
+        if app.config.get('TEST_MODE', False):
+            met_grid = TEST_MET_GRID
+        else:
+            met_grid = (MET_OPTIONS[met_source]['NX'], MET_OPTIONS[met_source]['NY'])
         start_dt = parse_form_datetime(f['start_time'])
         start_time, stop_time = map(seconds_since_2000, (f['start_time'], f['stop_time']))
         if met_source == 'aifs_6h':
@@ -510,7 +653,29 @@ def run():
                 "Unknown output quantities: " + ", ".join(invalid_quantities),
                 run_id=run_id
             )
-        
+
+        # The model holds the meteorological fields in arrays sized at compile
+        # time.  Refuse a grid the binary cannot hold instead of letting
+        # read_met() abort in the middle of the run.
+        capacity_ok, capacity_message = gpucheck.capacity_check(
+            PROBE['meta'], met_grid[0], met_grid[1], rep)
+        if not capacity_ok:
+            logger.error(f"[RUN] [{run_id}] Grid capacity check failed: {capacity_message}")
+            return validation_error(
+                f"The deployed model binary cannot read {met_name} "
+                f"({met_grid[0]}x{met_grid[1]} grid): {capacity_message}. "
+                "Rebuild it with larger -DEX/-DEY or select a coarser source.",
+                run_id=run_id
+            )
+
+        # Same for the GPU: give a clear message instead of a CUDA OOM.
+        headroom_error = gpu_headroom_error()
+        if headroom_error:
+            logger.error(f"[RUN] [{run_id}] GPU headroom check failed: {headroom_error}")
+            return validation_error(headroom_error, run_id=run_id)
+        logger.info(f"[RUN] [{run_id}] backend={BACKEND} grid={met_grid[0]}x{met_grid[1]} "
+                    f"particles={rep} ({capacity_message})")
+
         # Set forward/backward trajectory flag...
         direction = -1 if stop_time < start_time else 1
 
@@ -708,15 +873,49 @@ MET_LEV_HYBM[60] = 0.00000000000000E+00
     with open(ctl_file, 'w') as f: f.write(ctl_template)
     logger.info(f"[RUN] [{run_id}] Control file written at {ctl_file}.")
     
-    # Launch the MPTRAC programs with timeouts.
+    # Launch the MPTRAC programs with timeouts.  trac runs inside the GPU
+    # slot so that concurrent requests cannot exhaust the device memory.
+    # With MPTRAC_ACC_NOTIFY=1 the run also reports every device kernel, which
+    # is how the start-up verification proves the GPU is really used.
     atm_init_code, atm_init_output = run_command([ATM_INIT_CMD, ctl_file, init_file], timeout=120, run_id=run_id)
-    trac_code, trac_output = run_command([TRAC_CMD, dirlist_file, ctl_file, init_file], timeout=600, run_id=run_id)
-    
+    trac_env = {'NV_ACC_NOTIFY': '1'} if (BACKEND == 'gpu' and ACC_NOTIFY) else None
+    started = time.time()
+    with gpu_slot(run_id=run_id):
+        trac_code, trac_output = run_command(
+            [TRAC_CMD, dirlist_file, ctl_file, init_file],
+            timeout=600, run_id=run_id, env_extra=trac_env)
+    trac_seconds = time.time() - started
+    kernel_launches = count_kernel_launches(trac_output) if ACC_NOTIFY else None
+
     # Summary logging for success or failure.
     if atm_init_code != 0 or trac_code != 0:
         logger.error(f"[RUN] [{run_id}] Run failed: atm_init_code={atm_init_code}, trac_code={trac_code}")
     else:
-        logger.info(f"[RUN] [{run_id}] Run succeeded.")
+        logger.info(f"[RUN] [{run_id}] Run succeeded: backend={BACKEND} "
+                    f"trac={trac_seconds:.2f}s"
+                    f"{' kernels=' + str(kernel_launches) if kernel_launches is not None else ''}"
+                    f"{' (' + backend_label() + ')' if BACKEND == 'gpu' else ''}")
+    if kernel_launches == 0:
+        logger.warning(f"[RUN] [{run_id}] No device kernel launch was reported by trac: "
+                       f"the run may have fallen back to the host")
+
+    # Record which backend produced this result, next to the inputs.
+    compute_info = {
+        'backend': BACKEND,
+        'backend_label': backend_label(),
+        'trac_binary': os.path.abspath(TRAC_CMD),
+        'binary_md5': PROBE['binary'].get('md5'),
+        'gpu_targets': PROBE['binary'].get('gpu_targets'),
+        'gpu_cc': (PROBE['meta'] or {}).get('gpu_cc'),
+        'dims': (PROBE['meta'] or {}).get('dims'),
+        'met_grid': list(met_grid),
+        'particles': rep,
+        'trac_seconds': round(trac_seconds, 3),
+        'kernel_launches': kernel_launches,
+        'acc_notify': ACC_NOTIFY,
+    }
+    with open(os.path.join(work_dir, 'compute.json'), 'w') as fobj:
+        json.dump(compute_info, fobj, indent=2)
 
     # Combine tool output for the result page.
     combined_output = f"=== atm_init Output ===\n{atm_init_output}\n\n=== trac Output ===\n{trac_output}"
@@ -793,11 +992,40 @@ MET_LEV_HYBM[60] = 0.00000000000000E+00
             'result.html',
             run_id=run_id,
             stdout=combined_output,
-            plot_filenames=plot_filenames
+            plot_filenames=plot_filenames,
+            compute=compute_info
         )
     
     # Error page for a failed model run.
     return render_template('error.html', stdout=combined_output), 500
+
+# Machine-readable status for deployment checks, load balancers and
+# monitoring.  Returns 503 when the configured backend is not usable, so a
+# container that lost its GPU is taken out of service instead of silently
+# computing on the CPU.
+@app.route('/healthz')
+def healthz():
+    inventory = gpucheck.devices()
+    payload = {
+        'ok': PROBE['ok'],
+        'backend': BACKEND,
+        'backend_label': backend_label(),
+        'require_gpu': REQUIRE_GPU,
+        'test_mode': app.config.get('TEST_MODE', False),
+        'trac': os.path.abspath(TRAC_CMD),
+        'binary': {
+            'md5': PROBE['binary'].get('md5'),
+            'openacc': PROBE['binary'].get('openacc_fatbin'),
+            'gpu_targets': PROBE['binary'].get('gpu_targets'),
+            'deposition_kernels': PROBE['binary'].get('deposition_kernels'),
+        },
+        'dims': (PROBE['meta'] or {}).get('dims'),
+        'gpu_cc': (PROBE['meta'] or {}).get('gpu_cc'),
+        'gpus': inventory.get('gpus'),
+        'vram_estimate_mib': PROBE['vram'],
+        'problems': PROBE['problems'],
+    }
+    return jsonify(payload), 200 if PROBE['ok'] else 503
 
 # Render the terms and conditions page.
 @app.route('/terms')

@@ -1,0 +1,113 @@
+# syntax=docker/dockerfile:1
+# ---------------------------------------------------------------------------
+# GPU deployment image for the MPTRAC web runner.
+#
+# Build from the repository root, after scripts/build_gpu.sh has produced
+# bin_gpu/:
+#
+#   docker build -f projects/containers/gpu/Dockerfile.gpu -t mptrac-web-gpu:local .
+#
+# Base image
+#   nvidia/cuda:12.9.1-runtime-ubuntu24.04
+#   supplies glibc >= 2.38 (required by nvc-compiled executables), the CUDA
+#   runtime (libcudart.so.12) and the NVIDIA container entry points.
+#
+#   The NVHPC runtime libraries the binary links against (libacchost,
+#   libaccdevice, libnvomp, libnvhpcatm, ...) are not part of the CUDA image
+#   and are staged from the HPC SDK by
+#
+#       ./scripts/stage_nvhpc_runtime.sh
+#
+#   into projects/containers/gpu/nvhpc-runtime/ (21 MiB, not committed).
+#   Using the runtime closure of ldd keeps the image small; the alternative,
+#   nvcr.io/nvidia/nvhpc:25.7-runtime-cuda12.9-ubuntu24.04, is 15+ GiB.
+#
+# The image never falls back to the CPU: MPTRAC_REQUIRE_GPU=1 makes the web
+# runner refuse to start when the binary is not an OpenACC build or no CUDA
+# device is visible.
+# ---------------------------------------------------------------------------
+FROM nvidia/cuda:12.9.1-runtime-ubuntu24.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    MPLBACKEND=Agg \
+    MPLCONFIGDIR=/tmp/matplotlib \
+    XDG_DATA_HOME=/home/appuser/.local/share \
+    MPTRAC_HOME=/opt/mptrac \
+    MPTRAC_TRAC_BIN=/opt/mptrac/src/trac \
+    MPTRAC_ATM_INIT_BIN=/opt/mptrac/src/atm_init \
+    MPTRAC_ATM_CONV_BIN=/opt/mptrac/src/atm_conv \
+    MPTRAC_BUILD_META=/opt/mptrac/src/build_meta.json \
+    MPTRAC_REQUIRE_GPU=1 \
+    MPTRAC_GPU_SERIAL=1
+
+# NVHPC runtime, registered in the loader cache so that LD_LIBRARY_PATH stays
+# untouched (the CUDA image relies on the loader configuration as well).
+COPY projects/containers/gpu/nvhpc-runtime/lib/ /opt/nvhpc/lib/
+RUN echo /opt/nvhpc/lib > /etc/ld.so.conf.d/nvhpc-runtime.conf && ldconfig
+
+WORKDIR /opt/mptrac
+
+# Python and the netCDF runtime for trac/atm_conv.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        python3 python3-venv libnetcdf19t64 ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+# The web runner's dependencies, in their own environment.
+RUN python3 -m venv /opt/venv \
+    && /opt/venv/bin/pip install --no-cache-dir --upgrade pip
+ENV PATH=/opt/venv/bin:$PATH
+
+COPY projects/web_runner/requirements.txt /tmp/requirements.txt
+RUN /opt/venv/bin/pip install --no-cache-dir --only-binary=:all: \
+        -r /tmp/requirements.txt gunicorn \
+    && /opt/venv/bin/pip check
+
+# Model binaries.  atm_init and atm_conv do not touch the GPU, but they are
+# built by the same nvc invocation as trac so that all three agree on the
+# atm file layout and the particle capacity.
+COPY --chmod=755 bin_gpu/trac bin_gpu/time2jsec bin_gpu/atm_init bin_gpu/atm_conv /opt/mptrac/src/
+COPY --chmod=644 bin_gpu/build_meta.json /opt/mptrac/src/build_meta.json
+
+# Application, model data and the deposition regression used by the
+# start-up verification.
+COPY projects/web_runner/app.py projects/web_runner/gpucheck.py /opt/mptrac/projects/web_runner/
+COPY projects/web_runner/templates/ /opt/mptrac/projects/web_runner/templates/
+COPY projects/web_runner/static/ /opt/mptrac/projects/web_runner/static/
+COPY tests/depo_test/ /opt/mptrac/tests/depo_test/
+COPY tests/depo_gpu/ /opt/mptrac/tests/depo_gpu/
+COPY tests/data/ /opt/mptrac/tests/data/
+# Climatologies (OH fields, photolysis rates) that some control settings
+# reference, kept for parity with the CPU image.
+COPY data/ /opt/mptrac/data/
+
+COPY --chmod=755 projects/containers/gpu/entrypoint.sh /usr/local/bin/mptrac-entrypoint
+
+RUN useradd --create-home --uid 10001 appuser \
+    && mkdir -p /opt/mptrac/projects/web_runner/runs/working \
+                /opt/mptrac/projects/web_runner/runs/zips \
+                /opt/mptrac/projects/web_runner/runs/logs \
+    && chown -R appuser:appuser /opt/mptrac/projects/web_runner/runs
+
+USER appuser
+WORKDIR /opt/mptrac/projects/web_runner
+
+# Cache the Natural Earth data used for the trajectory plots, so that the
+# first request of a fresh container does not need network access.
+RUN python - <<'PY'
+from cartopy.io import shapereader
+shapereader.natural_earth(resolution='10m', category='physical', name='coastline')
+for resolution in ('110m', '50m', '10m'):
+    shapereader.natural_earth(
+        resolution=resolution,
+        category='cultural',
+        name='admin_0_boundary_lines_land',
+    )
+PY
+
+EXPOSE 80
+ENTRYPOINT ["/usr/local/bin/mptrac-entrypoint"]
+CMD ["gunicorn", "--workers", "4", "--timeout", "900", "--graceful-timeout", "30", \
+     "--bind", "0.0.0.0:80", "--access-logfile", "-", "--error-logfile", "-", "app:app"]

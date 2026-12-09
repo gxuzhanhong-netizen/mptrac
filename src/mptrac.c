@@ -6580,8 +6580,16 @@ void module_timesteps(
     int dd = 1;
 #endif
     if (dd) {
-      if (local && (atm->lon[ip] <= met0->lon[0]
-		    || atm->lon[ip] >= met0->lon[met0->nx - 1]
+      /* The meteo grid may be a spatial window whose longitudes are
+         continuous and may exceed 360 degrees.  Normalize the particle
+         longitude into the frame of the meteo grid before comparing. */
+      double lon = FMOD(atm->lon[ip], 360.);
+      if (lon < met0->lon[0])
+	lon += 360.;
+      else if (lon > met0->lon[met0->nx - 1])
+	lon -= 360.;
+      if (local && (lon <= met0->lon[0]
+		    || lon >= met0->lon[met0->nx - 1]
 		    || atm->lat[ip] <= latmin || atm->lat[ip] >= latmax))
 	cache->dt[ip] = 0.0;
     } else {
@@ -6913,6 +6921,38 @@ void mptrac_alloc(
 
   /* Create data region on GPU... */
 #ifdef _OPENACC
+
+  /* Check the free device memory before allocating, so that an
+     undersized device results in a diagnostic instead of a CUDA error... */
+  {
+    size_t need = 0;
+    if (ctl != NULL)
+      need += sizeof(ctl_t);
+    if (cache != NULL)
+      need += sizeof(cache_t);
+    if (clim != NULL)
+      need += sizeof(clim_t);
+    if (met0 != NULL)
+      need += sizeof(met_t);
+    if (met1 != NULL)
+      need += sizeof(met_t);
+    if (atm != NULL)
+      need += sizeof(atm_t);
+    if (depo != NULL)
+      need += sizeof(depo_t);
+    const int dev = acc_get_device_num(acc_device_nvidia);
+    const size_t avail =
+      acc_get_property(dev, acc_device_nvidia, acc_property_free_memory);
+    if (need > (size_t) (0.95 * (double) avail))
+      ERRMSG("Insufficient device memory: the model needs %.2f GiB but "
+	     "only %.2f GiB are free.  Reduce NP, EX, EY or DEP at compile "
+	     "time, or use MET_WINDOW with a smaller MET_WINDOW_NX and "
+	     "MET_WINDOW_NY, or a device with more memory.",
+	     (double) need / 1073741824., (double) avail / 1073741824.);
+    LOG(2, "Device memory: need %.2f GiB of %.2f GiB free",
+	(double) need / 1073741824., (double) avail / 1073741824.);
+  }
+
   SELECT_TIMER("CREATE_DATA_REGION", "MEMORY");
   if (ctl != NULL) {
     ctl_t *ctlup = *ctl;
@@ -7031,6 +7071,495 @@ void mptrac_free(
 
 /*****************************************************************************/
 
+/* ------------------------------------------------------------
+   Sliding meteo window...
+   ------------------------------------------------------------ */
+
+/*! Names of the two meteo files currently held in memory.  They are
+    needed to re-read the same two times when the window is moved. */
+static char met_window_file0[LEN], met_window_file1[LEN];
+
+/*!
+ * @brief Compute the bounding box of the particle cloud in grid-index space.
+ *
+ * The indices are expressed in units of grid cells of the global grid, with
+ * the origin at the first point of the global grid.  Longitudes are treated
+ * periodically, so the returned range is the smallest circular interval that
+ * contains all particles.
+ *
+ * @param met Meteo data structure providing the grid geometry.
+ * @param atm Particle data.
+ * @param imin Lower bound of the cloud in the longitude index.
+ * @param imax Upper bound of the cloud in the longitude index.
+ * @param jmin Lower bound of the cloud in the latitude index.
+ * @param jmax Upper bound of the cloud in the latitude index.
+ * @return 1 on success, 0 if no valid particle was found.
+ */
+
+static int met_window_bbox(
+  const met_t *met,
+  const atm_t *atm,
+  double *imin,
+  double *imax,
+  double *jmin,
+  double *jmax) {
+
+  if (met->win_nx < 2 || met->win_ny < 2 || met->coord_type != 0)
+    return 0;
+
+  const double dlon = met->lon[1] - met->lon[0];
+  const double dlat = met->lat[1] - met->lat[0];
+  const double lon_base = met->lon[0] - met->win_ix0 * dlon;
+  const double lat_base = met->lat[0] - met->win_iy0 * dlat;
+  const double nxg = (double) met->nx_glob;
+
+  double ref = 0, lo = 0, hi = 0, jlo = 1e30, jhi = -1e30;
+
+  int first = 1;
+
+  for (int ip = 0; ip < atm->np; ip++) {
+
+    if (!isfinite(atm->lon[ip]) || !isfinite(atm->lat[ip]))
+      continue;
+
+    /* Longitude index, periodic... */
+    double d = fmod(atm->lon[ip] - lon_base, 360.);
+    if (d < 0)
+      d += 360.;
+    const double i = d / dlon;
+
+    /* Latitude index... */
+    const double j = (atm->lat[ip] - lat_base) / dlat;
+
+    if (first) {
+      ref = i;
+      lo = 0;
+      hi = 0;
+      first = 0;
+    }
+
+    /* Smallest circular offset from the first particle... */
+    double di = i - ref;
+    di = fmod(di + 1.5 * nxg, nxg) - 0.5 * nxg;
+    if (di < lo)
+      lo = di;
+    if (di > hi)
+      hi = di;
+    if (j < jlo)
+      jlo = j;
+    if (j > jhi)
+      jhi = j;
+
+  }
+
+  if (first)
+    return 0;
+
+  *imin = ref + lo;
+  *imax = ref + hi;
+  *jmin = jlo;
+  *jmax = jhi;
+
+  return 1;
+}
+
+/*****************************************************************************/
+
+/*!
+ * @brief Copy the window geometry from one meteo buffer to another.
+ *
+ * @param src Source meteo data structure.
+ * @param dst Destination meteo data structure.
+ */
+
+static void met_window_copy(
+  const met_t *src,
+  met_t *dst) {
+
+  dst->win = src->win;
+  dst->win_ix0 = src->win_ix0;
+  dst->win_iy0 = src->win_iy0;
+  dst->win_nx = src->win_nx;
+  dst->win_ny = src->win_ny;
+  dst->nx_glob = src->nx_glob;
+  dst->ny_glob = src->ny_glob;
+
+  for (int ix = 0; ix < src->win_nx; ix++)
+    dst->lon[ix] = src->lon[ix];
+  for (int iy = 0; iy < src->win_ny; iy++)
+    dst->lat[iy] = src->lat[iy];
+}
+
+/*****************************************************************************/
+
+/*!
+ * @brief Select a spatial window that contains the whole particle cloud.
+ *
+ * The window is chosen as large as the compile-time capacity allows, and the
+ * cloud is centred in it with a margin of at least a few grid cells.
+ *
+ * @param ctl Control parameters.
+ * @param met Meteo data structure with the global grid geometry.
+ * @param atm Particle data.
+ * @param ix0 Window origin in the longitude index.
+ * @param iy0 Window origin in the latitude index.
+ * @param wnx Number of window columns.
+ * @param wny Number of window rows.
+ * @return 1 on success, 0 if the cloud is empty, -1 if it does not fit.
+ */
+
+static int met_window_choose(
+  const ctl_t *ctl,
+  const met_t *met,
+  const atm_t *atm,
+  int *ix0,
+  int *iy0,
+  int *wnx,
+  int *wny) {
+
+  double imin, imax, jmin, jmax;
+
+  if (!met_window_bbox(met, atm, &imin, &imax, &jmin, &jmax))
+    return 0;
+
+  const int nxg = met->nx_glob;
+  const int nyg = met->ny_glob;
+
+  int wx = (ctl->met_window_nx > 0) ? ctl->met_window_nx : (EX - 2);
+  int wy = (ctl->met_window_ny > 0) ? ctl->met_window_ny : EY;
+
+  wx = MIN(MAX(wx, 4), (wx >= nxg) ? nxg : EX);
+  wy = MIN(MAX(wy, 4), nyg);
+
+  /* Periodic longitude needs one extra column... */
+  if (wx == nxg && nxg > EX - 2)
+    wx = EX - 2;
+
+  /* Cells needed by the cloud, plus three cells of margin on each side.
+     The margin is required because potential vorticity is derived with a
+     horizontal stencil, so the outermost cells of a window are not
+     identical to those of the global grid. */
+  const int need_x = (int) ceil(imax - imin) + 7;
+  const int need_y = (int) ceil(jmax - jmin) + 7;
+
+  if (need_x + 6 > wx || need_y + 6 > wy)
+    ERRMSG("The particle cloud spans %d x %d cells including the required "
+	   "margin, but the meteo window provides only %d x %d cells.  "
+	   "Increase EX and EY at compile time or set MET_WINDOW_NX and "
+	   "MET_WINDOW_NY to a larger window (global grid: %d x %d cells).",
+	   need_x + 6, need_y + 6, wx, wy, nxg, nyg);
+
+  /* Margin around the cloud... */
+  int mx = (int) (ctl->met_window_margin * wx);
+  mx = MIN(MAX(mx, 3), (wx - need_x) / 2);
+  int my = (int) (ctl->met_window_margin * wy);
+  my = MIN(MAX(my, 3), (wy - need_y) / 2);
+
+  /* Place the window around the cloud... */
+  int i0 = ((int) floor(imin) - mx) % nxg;
+  if (i0 < 0)
+    i0 += nxg;
+
+  /* A window that covers all longitudes is periodic, so any origin would do;
+     use zero so that the layout matches a run without a window. */
+  if (wx >= nxg)
+    i0 = 0;
+
+  int j0 = (int) floor(jmin) - my;
+  j0 = MIN(MAX(j0, 0), nyg - wy);
+
+  *ix0 = i0;
+  *iy0 = j0;
+  *wnx = wx;
+  *wny = wy;
+
+  return 1;
+}
+
+/*****************************************************************************/
+
+/*!
+ * @brief Set the window geometry of a meteo buffer and fill its coordinates.
+ *
+ * The longitude and latitude arrays of the buffer are filled with the
+ * coordinates of the selected window.  Longitudes are continuous across the
+ * periodic boundary, i.e. they may exceed 360 degrees.
+ *
+ * @param ctl Control parameters.
+ * @param filename Name of a meteo file of the current time.
+ * @param atm Particle data used to select the window.
+ * @param met Meteo data structure to be set up.
+ * @return 1 on success, 0 if the file cannot be opened, -1 if the cloud
+ *         does not fit into the window.
+ */
+
+static int met_window_set(
+  const ctl_t *ctl,
+  const char *filename,
+  const atm_t *atm,
+  met_t *met) {
+
+  int ncid, varid;
+
+  /* Open file... */
+  if (nc_open(filename, NC_NOWRITE, &ncid) != NC_NOERR) {
+    WARN("Cannot open meteo file: %s", filename);
+    return 0;
+  }
+
+  /* The sliding window is only defined for regular lat/lon grids... */
+  int dim_lon, dim_lat;
+  if (nc_inq_dimid(ncid, "lon", &dim_lon) != NC_NOERR
+      || nc_inq_dimid(ncid, "lat", &dim_lat) != NC_NOERR)
+    ERRMSG("MET_WINDOW requires a latitude/longitude grid "
+	   "(variables 'lon' and 'lat')!");
+
+  /* Get global grid dimensions... */
+  int nxg, nyg;
+  NC_INQ_DIM("lon", &nxg, 2, 0, 0);
+  NC_INQ_DIM("lat", &nyg, 2, 0, 0);
+  if (nxg > DD_EX_GLOB || nyg > DD_EY_GLOB)
+    ERRMSG("Global meteo grid is too large!");
+
+  /* Read global coordinates... */
+  double *lon, *lat;
+  ALLOC(lon, double, nxg);
+  ALLOC(lat, double, nyg);
+  NC_GET_DOUBLE("lon", lon, 1);
+  NC_GET_DOUBLE("lat", lat, 1);
+
+  NC(nc_close(ncid));
+
+  /* Set the global geometry, which is the reference for the indices... */
+  met->win = 1;
+  met->nx_glob = nxg;
+  met->ny_glob = nyg;
+  met->win_ix0 = 0;
+  met->win_iy0 = 0;
+  met->win_nx = MIN(nxg, EX - 2);
+  met->win_ny = MIN(nyg, EY);
+  met->lon[0] = lon[0];
+  met->lon[1] = lon[1];
+  met->lat[0] = lat[0];
+  met->lat[1] = lat[1];
+
+  /* Select the window that contains the particle cloud... */
+  int ix0, iy0, wnx, wny;
+  const int status = met_window_choose(ctl, met, atm, &ix0, &iy0,
+				       &wnx, &wny);
+  if (status < 0) {
+    free(lon);
+    free(lat);
+    return -1;
+  }
+
+  /* Use the full grid if the cloud does not provide a constraint... */
+  if (status == 0) {
+    ix0 = 0;
+    iy0 = 0;
+    wnx = MIN(nxg, EX - 2);
+    wny = MIN(nyg, EY);
+  }
+
+  met->win_ix0 = ix0;
+  met->win_iy0 = iy0;
+  met->win_nx = wnx;
+  met->win_ny = wny;
+
+  /* Fill window coordinates, keeping longitudes continuous... */
+  for (int i = 0; i < wnx; i++) {
+    double v = lon[(ix0 + i) % nxg];
+    if (i > 0 && v < met->lon[i - 1])
+      v += 360.;
+    met->lon[i] = v;
+  }
+  for (int i = 0; i < wny; i++)
+    met->lat[i] = lat[iy0 + i];
+
+  if (ctl->met_window_verbose)
+    LOG(1, "MET_WINDOW: %d x %d cells at (%d, %d) of a %d x %d global grid",
+	wnx, wny, ix0, iy0, nxg, nyg);
+
+  free(lon);
+  free(lat);
+
+  return 1;
+}
+
+/*****************************************************************************/
+
+/*!
+ * @brief Check whether the particle cloud needs a new meteo window.
+ *
+ * @param met Meteo data structure providing the current window geometry.
+ * @param atm Particle data.
+ * @return 1 if the window has to be moved, 0 otherwise.
+ */
+
+static int met_window_need(
+  const met_t *met,
+  const atm_t *atm) {
+
+  /* Nothing to do without a window or with a global window... */
+  if (!met->win)
+    return 0;
+  if (met->win_nx >= met->nx_glob && met->win_ny >= met->ny_glob)
+    return 0;
+
+  double imin, imax, jmin, jmax;
+  if (!met_window_bbox(met, atm, &imin, &imax, &jmin, &jmax))
+    return 0;
+
+  const int nxg = met->nx_glob;
+
+  /* Offsets relative to the window origin... */
+  double rel = fmod(imin - met->win_ix0, (double) nxg);
+  if (rel < 0)
+    rel += nxg;
+  const double rel2 = rel + (imax - imin);
+
+  const int margin_x = MAX(3, (int) (0.05 * met->win_nx));
+  const int margin_y = MAX(3, (int) (0.05 * met->win_ny));
+
+  if (rel < margin_x || rel2 > met->win_nx - 1 - margin_x)
+    return 1;
+
+  const double rel_j = jmin - met->win_iy0;
+  const double rel_j2 = jmax - met->win_iy0;
+
+  if (rel_j < margin_y || rel_j2 > met->win_ny - 1 - margin_y)
+    return 1;
+
+  return 0;
+}
+
+/*****************************************************************************/
+
+/*!
+ * @brief Set up the sliding meteo window before the first time step.
+ *
+ * @param ctl Control parameters.
+ * @param clim Climatology data (unused).
+ * @param atm Particle data.
+ * @param met0 First meteo time.
+ * @param met1 Second meteo time.
+ * @param t Start time of the simulation.
+ */
+
+void mptrac_met_window_init(
+  ctl_t *ctl,
+  clim_t *clim,
+  atm_t *atm,
+  met_t *met0,
+  met_t *met1,
+  const double t) {
+
+  (void) clim;
+
+  if (!ctl->met_window)
+    return;
+
+  char filename[LEN];
+
+  get_met_filename(ctl, t + (ctl->direction == -1 ? -1 : 0), -1,
+		   ctl->metbase, ctl->dt_met, filename);
+
+  const int status = met_window_set(ctl, filename, atm, met0);
+
+  if (status == 0)
+    ERRMSG("Cannot open meteo file for the window set-up: %s", filename);
+  if (status < 0)
+    ERRMSG("The particle cloud does not fit into the meteo window of "
+	   "%d x %d cells.  Increase EX and EY at compile time, or set "
+	   "MET_WINDOW_NX and MET_WINDOW_NY to a larger window "
+	   "(the grid has %d x %d points).",
+	   MIN(met0->nx_glob, EX - 2), MIN(met1->ny_glob, EY),
+	   met0->nx_glob, met0->ny_glob);
+
+  met_window_copy(met0, met1);
+}
+
+/*****************************************************************************/
+
+/*!
+ * @brief Move the meteo window if the particle cloud left it.
+ *
+ * The two meteo times currently held in memory are re-read with the new
+ * window, so that the time interpolation remains unchanged.
+ *
+ * @param ctl Control parameters.
+ * @param clim Climatology data.
+ * @param atm Particle data.
+ * @param met0 First meteo time.
+ * @param met1 Second meteo time.
+ */
+
+void mptrac_met_window_check(
+  ctl_t *ctl,
+  clim_t *clim,
+  atm_t *atm,
+  met_t **met0,
+  met_t **met1) {
+
+  if (!ctl->met_window)
+    return;
+
+  /* The window decision is taken on the host from the particle positions.
+     On a GPU the host copy of the particle arrays is only refreshed when
+     output is written, which can be many time steps apart, so it has to be
+     brought up to date here.  Only the positions are needed. */
+#ifdef _OPENACC
+  {
+    const int npatm = atm->np;
+    if (npatm > 0) {
+#pragma acc update host(atm->np, atm->lon[0:npatm], atm->lat[0:npatm])
+    } else {
+#pragma acc update host(atm->np)
+    }
+  }
+#endif
+
+  if (!met_window_need(*met0, atm))
+    return;
+
+  /* Remember the time of both buffers... */
+  const double t0 = (*met0)->time, t1 = (*met1)->time;
+
+  if (met_window_file0[0] == '\0' || met_window_file1[0] == '\0')
+    ERRMSG("Meteo window cannot be moved without file names!");
+
+  const int status = met_window_set(ctl, met_window_file0, atm, *met0);
+
+  if (status == 0)
+    ERRMSG("Cannot re-open meteo file: %s", met_window_file0);
+  if (status < 0)
+    ERRMSG("The particle cloud no longer fits into the meteo window of "
+	   "%d x %d cells (global grid %d x %d).  Increase EX and EY at "
+	   "compile time or reduce the spread of the particles.",
+	   (*met0)->win_nx, (*met0)->win_ny, (*met0)->nx_glob,
+	   (*met0)->ny_glob);
+
+  met_window_copy(*met0, *met1);
+
+  /* Re-read both times with the new window... */
+  if (!mptrac_read_met(met_window_file0, ctl, clim, *met0, NULL))
+    ERRMSG("Cannot re-read meteo file: %s", met_window_file0);
+  if (!mptrac_read_met(met_window_file1, ctl, clim, *met1, NULL))
+    ERRMSG("Cannot re-read meteo file: %s", met_window_file1);
+
+  (*met0)->time = t0;
+  (*met1)->time = t1;
+
+  mptrac_update_device(NULL, NULL, NULL, met0, met1, NULL);
+
+  if (ctl->met_window_verbose)
+    LOG(1, "MET_WINDOW: moved to %d x %d cells at (%d, %d)",
+	(*met0)->win_nx, (*met0)->win_ny, (*met0)->win_ix0,
+	(*met0)->win_iy0);
+}
+
+/*****************************************************************************/
+
 void mptrac_get_met(
   ctl_t *ctl,
   clim_t *clim,
@@ -7057,11 +7586,13 @@ void mptrac_get_met(
 		     ctl->metbase, ctl->dt_met, filename);
     if (!mptrac_read_met(filename, ctl, clim, *met0, dd))
       ERRMSG("Cannot open file!");
+    strcpy(met_window_file0, filename);
 
     get_met_filename(ctl, t + (ctl->direction == 1 ? 1 : 0), 1,
 		     ctl->metbase, ctl->dt_met, filename);
     if (!mptrac_read_met(filename, ctl, clim, *met1, dd))
       ERRMSG("Cannot open file!");
+    strcpy(met_window_file1, filename);
 
     /* Update GPU... */
     mptrac_update_device(NULL, NULL, NULL, met0, met1, NULL);
@@ -7086,10 +7617,17 @@ void mptrac_get_met(
     *met1 = *met0;
     *met0 = mets;
 
+    /* Swap the file names accordingly... */
+    char swap[LEN];
+    strcpy(swap, met_window_file0);
+    strcpy(met_window_file0, met_window_file1);
+    strcpy(met_window_file1, swap);
+
     /* Read new meteo data... */
     get_met_filename(ctl, t, 1, ctl->metbase, ctl->dt_met, filename);
     if (!mptrac_read_met(filename, ctl, clim, *met1, dd))
       ERRMSG("Cannot open file!");
+    strcpy(met_window_file1, filename);
 
     /* Update GPU... */
     mptrac_update_device(NULL, NULL, NULL, NULL, met1, NULL);
@@ -7114,10 +7652,17 @@ void mptrac_get_met(
     *met1 = *met0;
     *met0 = mets;
 
+    /* Swap the file names accordingly... */
+    char swap[LEN];
+    strcpy(swap, met_window_file0);
+    strcpy(met_window_file0, met_window_file1);
+    strcpy(met_window_file1, swap);
+
     /* Read new meteo data... */
     get_met_filename(ctl, t, -1, ctl->metbase, ctl->dt_met, filename);
     if (!mptrac_read_met(filename, ctl, clim, *met0, dd))
       ERRMSG("Cannot open file!");
+    strcpy(met_window_file0, filename);
 
     /* Update GPU... */
     mptrac_update_device(NULL, NULL, NULL, met0, NULL, NULL);
@@ -7685,6 +8230,23 @@ void mptrac_read_ctl(
     (int) scan_ctl(filename, argc, argv, "MET_NC_LEVEL", -1, "0", NULL);
   ctl->met_nc_quant =
     (int) scan_ctl(filename, argc, argv, "MET_NC_QUANT", -1, "0", NULL);
+  ctl->met_window =
+    (int) scan_ctl(filename, argc, argv, "MET_WINDOW", -1, "0", NULL);
+  if (ctl->met_window < 0 || ctl->met_window > 1)
+    ERRMSG("Set MET_WINDOW to 0 (off) or 1 (sliding window)!");
+  ctl->met_window_nx =
+    (int) scan_ctl(filename, argc, argv, "MET_WINDOW_NX", -1, "0", NULL);
+  ctl->met_window_ny =
+    (int) scan_ctl(filename, argc, argv, "MET_WINDOW_NY", -1, "0", NULL);
+  ctl->met_window_margin =
+    (double) scan_ctl(filename, argc, argv, "MET_WINDOW_MARGIN", -1, "0.15",
+		      NULL);
+  ctl->met_window_verbose =
+    (int) scan_ctl(filename, argc, argv, "MET_WINDOW_VERBOSE", -1, "1", NULL);
+  if (ctl->met_window && (ctl->dd || ctl->met_type != 0))
+    ERRMSG("MET_WINDOW=1 requires NetCDF input without domain decomposition!");
+  if (ctl->met_window && ctl->met_window_margin < 0)
+    ERRMSG("MET_WINDOW_MARGIN must be non-negative!");
   ctl->met_zstd_level =
     (int) scan_ctl(filename, argc, argv, "MET_ZSTD_LEVEL", -1, "-3", NULL);
   ctl->met_zstd_nworkers =
@@ -10683,6 +11245,51 @@ void read_met_geopot(
 
 /*****************************************************************************/
 
+/*! Read a longitude or latitude coordinate of a spatial window.
+ *
+ *  The coordinates are read from the global grid, starting at index i0.
+ *  Longitudes may wrap around the periodic boundary; the returned values
+ *  are then continuous (e.g. 350, 355, 360, 365).
+ *
+ *  @param ncid NetCDF file identifier.
+ *  @param name Name of the coordinate variable.
+ *  @param n Number of points of the global grid.
+ *  @param i0 Index of the first point of the window.
+ *  @param wn Number of points of the window.
+ *  @param dest Destination array.
+ *  @param wrap 1 for a periodic longitude, 0 for a latitude.
+ */
+
+static void read_met_nc_win_coord(
+  const int ncid,
+  const char *name,
+  const int n,
+  const int i0,
+  const int wn,
+  double *dest,
+  const int wrap) {
+
+  int varid;
+
+  NC(nc_inq_varid(ncid, name, &varid));
+
+  double *help;
+  ALLOC(help, double, n);
+  NC(nc_get_var_double(ncid, varid, help));
+
+  for (int i = 0; i < wn; i++) {
+    const int j = (i0 + i) % n;
+    double v = help[j];
+    if (wrap && i > 0 && v < dest[i - 1])
+      v += 360.;
+    dest[i] = v;
+  }
+
+  free(help);
+}
+
+/*****************************************************************************/
+
 void read_met_nc_grid(
   const char *filename,
   const int ncid,
@@ -10775,17 +11382,59 @@ void read_met_nc_grid(
 
     /* Get grid dimensions and coordinates... */
     if (met->coord_type == 0) {
+
       /* Longitude/latitude grid... */
-      NC_INQ_DIM("lon", &met->nx, 2, EX, 1);
-      LOG(2, "Number of longitudes: %d", met->nx);
+      int nxg, nyg;
+      NC_INQ_DIM("lon", &nxg, 2, 0, 0);
+      NC_INQ_DIM("lat", &nyg, 2, 0, 0);
 
-      NC_INQ_DIM("lat", &met->ny, 2, EY, 1);
-      LOG(2, "Number of latitudes: %d", met->ny);
+      if (met->win) {
 
-      NC_GET_DOUBLE("lon", met->lon, 1);
+	/* Check the window geometry provided by the caller... */
+	if (met->nx_glob != nxg || met->ny_glob != nyg)
+	  ERRMSG("Meteo grid dimensions changed between files!");
+	if (met->win_nx < 2 || met->win_ny < 2
+	    || met->win_nx > EX || met->win_ny > EY)
+	  ERRMSG("Invalid meteo window size (%d x %d)!",
+		 met->win_nx, met->win_ny);
+	if (met->win_ix0 < 0 || met->win_ix0 >= nxg
+	    || met->win_iy0 < 0 || met->win_iy0 + met->win_ny > nyg)
+	  ERRMSG("Invalid meteo window origin (%d, %d)!",
+		 met->win_ix0, met->win_iy0);
+
+	/* Read the window coordinates... */
+	read_met_nc_win_coord(ncid, "lon", nxg, met->win_ix0, met->win_nx,
+			      met->lon, 1);
+	read_met_nc_win_coord(ncid, "lat", nyg, met->win_iy0, met->win_ny,
+			      met->lat, 0);
+	met->nx = met->win_nx;
+	met->ny = met->win_ny;
+
+      } else {
+
+	/* The whole grid must fit into the compile-time capacity.  One
+	   extra column is needed to close the periodic longitude... */
+	if (nxg > EX - 2 || nyg > EY)
+	  ERRMSG("Meteo grid of %d x %d points exceeds the compile-time "
+		 "capacity of %d x %d; recompile with larger EX and EY or "
+		 "set MET_WINDOW=1 to process the grid in spatial windows!",
+		 nxg, nyg, EX - 2, EY);
+	met->nx = nxg;
+	met->ny = nyg;
+	met->nx_glob = nxg;
+	met->ny_glob = nyg;
+	met->win_nx = nxg;
+	met->win_ny = nyg;
+	met->win_ix0 = 0;
+	met->win_iy0 = 0;
+	NC_GET_DOUBLE("lon", met->lon, 1);
+	NC_GET_DOUBLE("lat", met->lat, 1);
+      }
+
+      LOG(2, "Number of longitudes: %d (global %d)", met->nx, met->nx_glob);
+      LOG(2, "Number of latitudes: %d (global %d)", met->ny, met->ny_glob);
       LOG(2, "Longitudes: %g, %g ... %g deg",
 	  met->lon[0], met->lon[1], met->lon[met->nx - 1]);
-      NC_GET_DOUBLE("lat", met->lat, 1);
       LOG(2, "Latitudes: %g, %g ... %g deg",
 	  met->lat[0], met->lat[1], met->lat[met->ny - 1]);
 
@@ -11443,6 +12092,230 @@ static void met_global_2d_check_var(
 
 /*****************************************************************************/
 
+/*! Read a 2-D variable from a netCDF file into a spatial window.
+ *
+ *  The window is described by met->win_ix0, met->win_iy0, met->win_nx,
+ *  and met->win_ny.  If the window extends beyond the eastern edge of the
+ *  global grid, the remaining columns are read from the western edge
+ *  (periodic longitude), so a window may straddle the date line.
+ *
+ *  @param ncid NetCDF file identifier.
+ *  @param varid Variable identifier.
+ *  @param met Meteo data structure holding the window geometry.
+ *  @param help Destination buffer with layout [iy][ix].
+ */
+
+static void read_met_nc_win_2d(
+  const int ncid,
+  const int varid,
+  const met_t *met,
+  float *help,
+  const int packed) {
+
+  int ndims;
+
+  NC(nc_inq_varndims(ncid, varid, &ndims));
+  if (ndims < 2)
+    ERRMSG("Unexpected number of dimensions in 2-D meteo variable!");
+
+  const int wx = met->win_nx;
+  const int wy = met->win_ny;
+  const int n1 = MIN(wx, met->nx_glob - met->win_ix0);
+  const int n2 = wx - n1;
+
+  size_t start[NC_MAX_VAR_DIMS];
+  size_t count[NC_MAX_VAR_DIMS];
+  for (int i = 0; i < ndims; i++) {
+    start[i] = 0;
+    count[i] = 1;
+  }
+
+  /* Read the western part of the window... */
+  start[ndims - 2] = (size_t) met->win_iy0;
+  start[ndims - 1] = (size_t) met->win_ix0;
+  count[ndims - 2] = (size_t) wy;
+  count[ndims - 1] = (size_t) n1;
+
+  if (packed) {
+    short *tmp;
+    ALLOC(tmp, short, wy * n1);
+    NC(nc_get_vara_short(ncid, varid, start, count, tmp));
+#pragma omp parallel for default(shared)
+    for (int iy = 0; iy < wy; iy++)
+      for (int ix = 0; ix < n1; ix++)
+	help[iy * wx + ix] = (float) tmp[iy * n1 + ix];
+    free(tmp);
+  } else if (n1 == wx) {
+    /* The window does not wrap around; the two layouts coincide. */
+    NC(nc_get_vara_float(ncid, varid, start, count, help));
+  } else {
+    /* The window wraps around the date line, so the rows read from the
+     * file are narrower than the rows of the destination buffer and the
+     * data have to be copied row by row. */
+    float *tmp;
+    ALLOC(tmp, float, wy * n1);
+    NC(nc_get_vara_float(ncid, varid, start, count, tmp));
+#pragma omp parallel for default(shared)
+    for (int iy = 0; iy < wy; iy++)
+      for (int ix = 0; ix < n1; ix++)
+	help[iy * wx + ix] = tmp[iy * n1 + ix];
+    free(tmp);
+  }
+
+  /* Read the eastern part from the beginning of the global grid... */
+  if (n2 > 0) {
+
+    start[ndims - 1] = 0;
+    count[ndims - 1] = (size_t) n2;
+
+    if (packed) {
+      short *tmp;
+      ALLOC(tmp, short, wy * n2);
+      NC(nc_get_vara_short(ncid, varid, start, count, tmp));
+#pragma omp parallel for default(shared)
+      for (int iy = 0; iy < wy; iy++)
+	for (int ix = 0; ix < n2; ix++)
+	  help[iy * wx + n1 + ix] = (float) tmp[iy * n2 + ix];
+      free(tmp);
+    } else {
+      float *tmp;
+      ALLOC(tmp, float, wy * n2);
+      NC(nc_get_vara_float(ncid, varid, start, count, tmp));
+#pragma omp parallel for default(shared)
+      for (int iy = 0; iy < wy; iy++)
+	for (int ix = 0; ix < n2; ix++)
+	  help[iy * wx + n1 + ix] = tmp[iy * n2 + ix];
+      free(tmp);
+    }
+  }
+}
+
+/*****************************************************************************/
+
+/*! Read a 3-D variable from a netCDF file into a spatial window.
+ *
+ *  The data are stored in the destination buffer with the layout
+ *  [level][latitude][longitude], independent of whether the variable is
+ *  packed as short integers.
+ *
+ *  @param ncid NetCDF file identifier.
+ *  @param varid Variable identifier.
+ *  @param met Meteo data structure holding the window and level geometry.
+ *  @param help Destination buffer with layout [ip][iy][ix].
+ *  @param packed 1 if the variable is stored as short integers.
+ */
+
+static void read_met_nc_win_3d(
+  const int ncid,
+  const int varid,
+  const met_t *met,
+  float *help,
+  const int packed) {
+
+  int ndims;
+
+  NC(nc_inq_varndims(ncid, varid, &ndims));
+  if (ndims < 3)
+    ERRMSG("Unexpected number of dimensions in 3-D meteo variable!");
+
+  const int wx = met->win_nx;
+  const int wy = met->win_ny;
+  const int np = met->np;
+  const int n1 = MIN(wx, met->nx_glob - met->win_ix0);
+  const int n2 = wx - n1;
+
+  size_t start[NC_MAX_VAR_DIMS];
+  size_t count[NC_MAX_VAR_DIMS];
+  for (int i = 0; i < ndims; i++) {
+    start[i] = 0;
+    count[i] = 1;
+  }
+
+  start[ndims - 3] = 0;
+  start[ndims - 2] = (size_t) met->win_iy0;
+  start[ndims - 1] = (size_t) met->win_ix0;
+  count[ndims - 3] = (size_t) np;
+  count[ndims - 2] = (size_t) wy;
+  count[ndims - 1] = (size_t) n1;
+
+  /* Read the western part of the window... */
+  if (packed) {
+
+    short *tmp;
+    ALLOC(tmp, short, np * wy * n1);
+    NC(nc_get_vara_short(ncid, varid, start, count, tmp));
+
+#pragma omp parallel for default(shared)
+    for (int ip = 0; ip < np; ip++)
+      for (int iy = 0; iy < wy; iy++)
+	for (int ix = 0; ix < n1; ix++)
+	  help[ARRAY_3D(ip, iy, wy, ix, wx)] =
+	    (float) tmp[ARRAY_3D(ip, iy, wy, ix, n1)];
+
+    free(tmp);
+
+  } else if (n1 == wx) {
+    /* The window does not wrap around; the two layouts coincide. */
+    NC(nc_get_vara_float(ncid, varid, start, count, help));
+  } else {
+
+    /* The window wraps around the date line, so the rows read from the
+     * file are narrower than the rows of the destination buffer. */
+    float *tmp;
+    ALLOC(tmp, float, np * wy * n1);
+    NC(nc_get_vara_float(ncid, varid, start, count, tmp));
+
+#pragma omp parallel for default(shared)
+    for (int ip = 0; ip < np; ip++)
+      for (int iy = 0; iy < wy; iy++)
+	for (int ix = 0; ix < n1; ix++)
+	  help[ARRAY_3D(ip, iy, wy, ix, wx)] =
+	    tmp[ARRAY_3D(ip, iy, wy, ix, n1)];
+
+    free(tmp);
+  }
+
+  /* Read the eastern part from the beginning of the global grid... */
+  if (n2 > 0) {
+
+    start[ndims - 1] = 0;
+    count[ndims - 1] = (size_t) n2;
+
+    if (packed) {
+
+      short *tmp;
+      ALLOC(tmp, short, np * wy * n2);
+      NC(nc_get_vara_short(ncid, varid, start, count, tmp));
+
+#pragma omp parallel for default(shared)
+      for (int ip = 0; ip < np; ip++)
+	for (int iy = 0; iy < wy; iy++)
+	  for (int ix = 0; ix < n2; ix++)
+	    help[ARRAY_3D(ip, iy, wy, n1 + ix, wx)] =
+	      (float) tmp[ARRAY_3D(ip, iy, wy, ix, n2)];
+
+      free(tmp);
+
+    } else {
+
+      float *tmp;
+      ALLOC(tmp, float, np * wy * n2);
+      NC(nc_get_vara_float(ncid, varid, start, count, tmp));
+
+#pragma omp parallel for default(shared)
+      for (int ip = 0; ip < np; ip++)
+	for (int iy = 0; iy < wy; iy++)
+	  for (int ix = 0; ix < n2; ix++)
+	    help[ARRAY_3D(ip, iy, wy, n1 + ix, wx)] =
+	      tmp[ARRAY_3D(ip, iy, wy, ix, n2)];
+
+      free(tmp);
+    }
+  }
+}
+
+/*****************************************************************************/
+
 int read_met_nc_2d(
   const int ncid,
   const char *const varnames[],
@@ -11469,16 +12342,80 @@ int read_met_nc_2d(
   if (varsel == NULL)
     return 0;
 
+  /* Read data from a spatial window... */
+  if (met->win) {
+
+    /* Check meteo data layout... */
+    if (ctl->met_convention != 0)
+      ERRMSG("MET_WINDOW requires MET_CONVENTION=0!");
+
+    /* Check packing... */
+    const int packed = (ctl->met_nc_scale
+			&& nc_get_att_float(ncid, varid, "add_offset",
+					    &offset) == NC_NOERR
+			&& nc_get_att_float(ncid, varid, "scale_factor",
+					    &scalfac) == NC_NOERR);
+
+    /* Read fill value and missing value... */
+    float fillval, missval;
+    if (packed) {
+      short fillval_s = 0, missval_s = 0;
+      if (nc_get_att_short(ncid, varid, "_FillValue", &fillval_s) != NC_NOERR)
+	fillval_s = 0;
+      if (nc_get_att_short(ncid, varid, "missing_value",
+			   &missval_s) != NC_NOERR)
+	missval_s = 0;
+      fillval = (float) fillval_s;
+      missval = (float) missval_s;
+    } else {
+      if (nc_get_att_float(ncid, varid, "_FillValue", &fillval) != NC_NOERR)
+	fillval = 0;
+      if (nc_get_att_float(ncid, varid, "missing_value",
+			   &missval) != NC_NOERR)
+	missval = 0;
+    }
+
+    /* Write info... */
+    LOG(2, "Read 2-D variable: %s (window %d x %d at %d, %d)",
+	varsel, met->win_nx, met->win_ny, met->win_ix0, met->win_iy0);
+
+    /* Allocate... */
+    float *help;
+    ALLOC(help, float, met->win_nx * met->win_ny);
+
+    /* Read window... */
+    read_met_nc_win_2d(ncid, varid, met, help, packed);
+
+    /* Copy and check data... */
+    omp_set_dynamic(1);
+#pragma omp parallel for default(shared)
+    for (int ix = 0; ix < met->win_nx; ix++)
+      for (int iy = 0; iy < met->win_ny; iy++) {
+	if (init)
+	  dest[ix][iy] = 0;
+	const float raw = help[iy * met->win_nx + ix];
+	const float aux = packed ? (raw * scalfac + offset) : raw;
+	if ((fillval == 0 || raw != fillval)
+	    && (missval == 0 || raw != missval) && fabsf(aux) < 1e14f)
+	  dest[ix][iy] += scl * aux;
+	else
+	  dest[ix][iy] = NAN;
+      }
+    omp_set_dynamic(0);
+
+    /* Free... */
+    free(help);
+  }
+
   /* Read packed data... */
-  if (ctl->met_nc_scale && !ctl->dd
+  else if (ctl->met_nc_scale && !ctl->dd
       && nc_get_att_float(ncid, varid, "add_offset", &offset) == NC_NOERR
       && nc_get_att_float(ncid, varid, "scale_factor",
 			  &scalfac) == NC_NOERR) {
 
     /* Allocate... */
     short *help;
-    ALLOC(help, short,
-	  EX * EY * EP);
+    ALLOC(help, short, met->nx * met->ny);
 
     /* Read fill value and missing value... */
     short fillval, missval;
@@ -11525,8 +12462,7 @@ int read_met_nc_2d(
 
     /* Allocate... */
     float *help;
-    ALLOC(help, float,
-	  EX * EY);
+    ALLOC(help, float, met->nx * met->ny);
 
     /* Read fill value and missing value... */
     float fillval, missval;
@@ -11806,16 +12742,80 @@ int read_met_nc_3d(
   if (varsel == NULL)
     return 0;
 
+  /* Read data from a spatial window... */
+  if (met->win) {
+
+    /* Check meteo data layout... */
+    if (ctl->met_convention != 0)
+      ERRMSG("MET_WINDOW requires MET_CONVENTION=0!");
+
+    /* Check packing... */
+    const int packed = (ctl->met_nc_scale
+			&& nc_get_att_float(ncid, varid, "add_offset",
+					    &offset) == NC_NOERR
+			&& nc_get_att_float(ncid, varid, "scale_factor",
+					    &scalfac) == NC_NOERR);
+
+    /* Read fill value and missing value... */
+    float fillval, missval;
+    if (packed) {
+      short fillval_s = 0, missval_s = 0;
+      if (nc_get_att_short(ncid, varid, "_FillValue", &fillval_s) != NC_NOERR)
+	fillval_s = 0;
+      if (nc_get_att_short(ncid, varid, "missing_value",
+			   &missval_s) != NC_NOERR)
+	missval_s = 0;
+      fillval = (float) fillval_s;
+      missval = (float) missval_s;
+    } else {
+      if (nc_get_att_float(ncid, varid, "_FillValue", &fillval) != NC_NOERR)
+	fillval = 0;
+      if (nc_get_att_float(ncid, varid, "missing_value",
+			   &missval) != NC_NOERR)
+	missval = 0;
+    }
+
+    /* Write info... */
+    LOG(2, "Read 3-D variable: %s (window %d x %d at %d, %d)",
+	varsel, met->win_nx, met->win_ny, met->win_ix0, met->win_iy0);
+
+    /* Allocate... */
+    float *help;
+    ALLOC(help, float, met->win_nx * met->win_ny * met->np);
+
+    /* Read window... */
+    read_met_nc_win_3d(ncid, varid, met, help, packed);
+
+    /* Copy and check data... */
+    omp_set_dynamic(1);
+#pragma omp parallel for default(shared)
+    for (int ix = 0; ix < met->win_nx; ix++)
+      for (int iy = 0; iy < met->win_ny; iy++)
+	for (int ip = 0; ip < met->np; ip++) {
+	  const float raw =
+	    help[ARRAY_3D(ip, iy, met->win_ny, ix, met->win_nx)];
+	  const float aux = packed ? (raw * scalfac + offset) : raw;
+	  if ((fillval == 0 || raw != fillval)
+	      && (missval == 0 || raw != missval) && fabsf(aux) < 1e14f)
+	    dest[ix][iy][ip] = scl * aux;
+	  else
+	    dest[ix][iy][ip] = NAN;
+	}
+    omp_set_dynamic(0);
+
+    /* Free... */
+    free(help);
+  }
+
   /* Read packed data... */
-  if (ctl->met_nc_scale && !ctl->dd
+  else if (ctl->met_nc_scale && !ctl->dd
       && nc_get_att_float(ncid, varid, "add_offset", &offset) == NC_NOERR
       && nc_get_att_float(ncid, varid, "scale_factor",
 			  &scalfac) == NC_NOERR) {
 
     /* Allocate... */
     short *help;
-    ALLOC(help, short,
-	  EX * EY * EP);
+    ALLOC(help, short, met->nx * met->ny * met->np);
 
     /* Read fill value and missing value... */
     short fillval, missval;
@@ -11861,8 +12861,7 @@ int read_met_nc_3d(
 
     /* Allocate... */
     float *help;
-    ALLOC(help, float,
-	  EX * EY * EP);
+    ALLOC(help, float, met->nx * met->ny * met->np);
 
     /* Read fill value and missing value... */
     float fillval, missval;

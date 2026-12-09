@@ -186,6 +186,25 @@ with MPTRAC is often the most challenging step for new users, these
 scripts are intended to simplify the process and serve as a helpful
 starting point.
 
+## Global grids that do not fit the meteo buffers
+
+The meteo buffers are statically sized (`EX`, `EY`, `EP`). A global
+0.25° grid (1440 × 721) needs about 21 GiB for the two time-interpolated
+buffers at 140 levels and therefore cannot be held in device memory on an
+8 GB GPU, no matter how the particle array is sized.
+
+For such grids, `MET_WINDOW=1` reads only a spatial window of the global
+grid into the buffers and moves the window when the particle cloud
+approaches its edge. The window is chosen from the particle positions,
+re-read from the same netCDF files by hyperslab, and handled transparently
+by all interpolation and physics modules. The results are identical to an
+unwindowed run as long as the required margin around the cloud is
+respected; a cloud that outgrows the window is an error, not a silent
+degradation.
+
+See [sliding meteo windows](../MET_WINDOW.md) for the control parameters,
+the memory arithmetic and the validation results.
+
 ## MeteoCloud data archive in Jülich
 
 For registered users and collaboration partners at the Jülich

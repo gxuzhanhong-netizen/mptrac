@@ -2948,6 +2948,23 @@ typedef struct {
   /*! Number of digits for quantization of netCDF meteo files (0=off). */
   int met_nc_quant;
 
+  /*! Use a sliding spatial window of the meteo grid (0=off, 1=on).
+     This allows global grids that are larger than the compile-time
+     capacity EX x EY to be processed on a single device. */
+  int met_window;
+
+  /*! Requested window size in grid cells (0=auto). */
+  int met_window_nx;
+
+  /*! Requested window size in grid cells (0=auto). */
+  int met_window_ny;
+
+  /*! Margin around the particle cloud, as a fraction of the window size. */
+  double met_window_margin;
+
+  /*! Report window moves and statistics in the log (0=off, 1=on). */
+  int met_window_verbose;
+
   /*! ZSTD compression level (from -5 to 22, default=-3). */
   int met_zstd_level;
 
@@ -3968,6 +3985,27 @@ typedef struct {
 
   /*! Number of model levels. */
   int npl;
+
+  /*! Window mode: 1 = this buffer holds a spatial window of the global grid. */
+  int win;
+
+  /*! Origin of the window in the global grid (0 if the window is global). */
+  int win_ix0;
+
+  /*! Origin of the window in the global grid (0 if the window is global). */
+  int win_iy0;
+
+  /*! Number of global grid columns read into the window. */
+  int win_nx;
+
+  /*! Number of global grid rows read into the window. */
+  int win_ny;
+
+  /*! Number of columns of the global grid. */
+  int nx_glob;
+
+  /*! Number of rows of the global grid. */
+  int ny_glob;
 
   /*! Longitudes [deg]. */
   double lon[EX];
@@ -7564,6 +7602,49 @@ void mptrac_get_met(
   met_t ** met0,
   met_t ** met1,
   dd_t * dd);
+
+/**
+ * @brief Set up the sliding meteo window before the first time step.
+ *
+ * The window is selected such that it contains the whole particle cloud and
+ * fits into the compile-time capacity EX x EY.  This allows to process
+ * global grids that are larger than the capacity, which would otherwise
+ * exhaust the memory of the device.
+ *
+ * @param ctl  Control parameters (MET_WINDOW must be enabled).
+ * @param clim Climatology data.
+ * @param atm  Particle data.
+ * @param met0 First meteo time.
+ * @param met1 Second meteo time.
+ * @param t    Start time of the simulation.
+ */
+void mptrac_met_window_init(
+  ctl_t * ctl,
+  clim_t * clim,
+  atm_t * atm,
+  met_t * met0,
+  met_t * met1,
+  const double t);
+
+/**
+ * @brief Move the meteo window if the particle cloud left it.
+ *
+ * The two meteo times currently held in memory are re-read with the new
+ * window.  The function stops the model with a diagnostic message if the
+ * cloud no longer fits into the window.
+ *
+ * @param ctl  Control parameters.
+ * @param clim Climatology data.
+ * @param atm  Particle data.
+ * @param met0 First meteo time.
+ * @param met1 Second meteo time.
+ */
+void mptrac_met_window_check(
+  ctl_t * ctl,
+  clim_t * clim,
+  atm_t * atm,
+  met_t ** met0,
+  met_t ** met1);
 
 /**
  * @brief Initializes the MPTRAC model and its associated components.

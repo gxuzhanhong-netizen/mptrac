@@ -129,6 +129,9 @@ int main(
     int peak_np = atm->np;
 #endif
 
+    /* Set up the sliding meteo window... */
+    mptrac_met_window_init(ctl, clim, atm, met0, met1, ctl->t_start);
+
     /* ------------------------------------------------------------
        Loop over timesteps...
        ------------------------------------------------------------ */
@@ -144,6 +147,9 @@ int main(
 
       /* Get meteo data... */
       mptrac_get_met(ctl, clim, t, &met0, &met1, dd);
+
+      /* Keep the particle cloud inside the meteo window... */
+      mptrac_met_window_check(ctl, clim, atm, &met0, &met1);
 
       /* Recommend time step from horizontal grid spacing... */
       if (t == ctl->t_start) {
@@ -195,6 +201,7 @@ int main(
 
       /* Run a single time step... */
       mptrac_run_timestep(ctl, cache, clim, &met0, &met1, atm, depo, t, dd);
+
 #ifdef DD
       if (ctl->dd && atm->np > peak_np)
 	peak_np = atm->np;
